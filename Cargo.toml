@@ -7,6 +7,7 @@ edition = "2021"
 rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "logging", "std"] }
 webpki-roots = "0.26"
 eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow", "persistence"] }
+egui = "0.29"
 
 [profile.release]
 opt-level = "z"
