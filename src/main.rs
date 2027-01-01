@@ -5,15 +5,81 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const CANDIDATES: &[&str] = &[
-    "140.82.112.3", "140.82.112.4", "140.82.113.3", "140.82.113.4",
-    "140.82.114.3", "140.82.114.4", "140.82.121.3", "140.82.121.4",
-    "20.205.243.166", "20.27.177.113", "20.87.245.0", "20.200.245.247",
-    "20.248.137.48", "20.207.73.82", "20.233.83.145", "20.201.28.151",
-    "52.74.223.119", "52.192.72.89", "54.169.195.247", "13.250.177.223",
-    "13.229.188.59", "52.76.191.232", "54.251.168.42", "18.139.195.168",
-    "20.254.169.2", "20.241.226.252", "20.175.192.147", "20.199.39.232",
-];
+/// 候选获取：①系统 DNS 解析 ②DoH 多源解析（阿里/腾讯/Cloudflare/Google）
+/// ③GitHub 官方 IP 段展开采样。三路合并去重。
+fn gather_candidates(host: &str) -> Vec<String> {
+    use std::collections::BTreeSet;
+    let mut set: BTreeSet<String> = BTreeSet::new();
+    // ① 系统 DNS
+    if let Ok(addrs) = format!("{host}:443").to_socket_addrs() {
+        for a in addrs {
+            if a.is_ipv4() {
+                set.insert(a.ip().to_string());
+            }
+        }
+    }
+    // ② DoH 多源
+    let doh = [
+        format!("https://dns.alidns.com/resolve?name={host}&type=A"),
+        format!("https://doh.pub/dns-query?name={host}&type=A"),
+        format!("https://cloudflare-dns.com/dns-query?name={host}&type=A"),
+        format!("https://dns.google/resolve?name={host}&type=A"),
+    ];
+    for url in doh {
+        if let Some(body) = https_get(&url) {
+            for ip in extract_ips(&body) {
+                set.insert(ip);
+            }
+        }
+    }
+    // ③ GitHub 官方段展开（github.com 所在段采样）
+    if host == "github.com" || host.ends_with(".github.com") {
+        for base in ["140.82.112", "140.82.113", "140.82.114", "140.82.121"] {
+            for last in [3u8, 4, 5, 6] {
+                set.insert(format!("{base}.{last}"));
+            }
+        }
+    }
+    set.into_iter().collect()
+}
+
+/// 极简 HTTPS GET（DoH 用，JSON 接口）。
+fn https_get(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://")?;
+    let (host, path) = rest.split_once('/')?;
+    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let config = Arc::new(
+        rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+    let addr = format!("{host}:443").to_socket_addrs().ok()?.next()?;
+    let mut tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).ok()?;
+    tcp.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    let server_name = rustls::pki_types::ServerName::try_from(host.to_string()).ok()?;
+    let mut conn = rustls::ClientConnection::new(config, server_name).ok()?;
+    let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
+    tls.write_all(
+        format!("GET /{path} HTTP/1.1\r\nHost: {host}\r\nAccept: application/dns-json\r\nConnection: close\r\n\r\n")
+            .as_bytes(),
+    )
+    .ok()?;
+    let mut buf = String::new();
+    tls.read_to_string(&mut buf).ok()?;
+    Some(buf)
+}
+
+/// 从 DoH JSON 里抠 IPv4。
+fn extract_ips(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in body.split('"') {
+        let p: Vec<&str> = part.split('.').collect();
+        if p.len() == 4 && p.iter().all(|x| !x.is_empty() && x.chars().all(|c| c.is_ascii_digit())) {
+            out.push(part.to_string());
+        }
+    }
+    out
+}
 
 fn test_ip(ip: &str, host: &str, config: &Arc<rustls::ClientConfig>) -> Result<f64, String> {
     let mut total = 0f64;
@@ -54,8 +120,9 @@ fn main() {
             .with_root_certificates(roots)
             .with_no_client_auth(),
     );
-    println!("真测 {host} 候选 {} 个 IP（TLS+SNI+HTTP，两轮）…\n", CANDIDATES.len());
-    let handles: Vec<_> = CANDIDATES
+    let candidates = gather_candidates(&host);
+    println!("获取候选 {} 个 IP，真测中（TLS+SNI+HTTP，两轮）…\n", candidates.len());
+    let handles: Vec<_> = candidates
         .iter()
         .map(|ip| {
             let ip = ip.to_string();
