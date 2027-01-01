@@ -1,0 +1,12 @@
+[package]
+name = "github-ip-test"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "logging", "std"] }
+webpki-roots = "0.26"
+
+[profile.release]
+opt-level = "z"
+strip = true
