@@ -112,8 +112,8 @@ fn test_ip(ip: &str, host: &str, config: &Arc<rustls::ClientConfig>) -> Result<f
     Ok(total / 2.0)
 }
 
-fn main() {
-    let host = std::env::args().nth(1).unwrap_or_else(|| "github.com".into());
+fn run_test(host: &str) -> String {
+    let host = host.to_string();
     let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let config = Arc::new(
         rustls::ClientConfig::builder()
@@ -121,7 +121,7 @@ fn main() {
             .with_no_client_auth(),
     );
     let candidates = gather_candidates(&host);
-    println!("获取候选 {} 个 IP，真测中（TLS+SNI+HTTP，两轮）…\n", candidates.len());
+    let mut out = format!("获取候选 {} 个 IP（TLS+SNI+HTTP 两轮真测）\n\n", candidates.len());
     let handles: Vec<_> = candidates
         .iter()
         .map(|ip| {
@@ -144,22 +144,95 @@ fn main() {
         }
     }
     ok.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
-    println!("=== 可用（按耗时）===");
+    out.push_str("=== 可用（按耗时）===\n");
     for (ip, ms) in &ok {
-        println!("{ip:18} {ms:7.0} ms");
+        out.push_str(&format!("{ip:18} {ms:7.0} ms\n"));
     }
-    println!("\n=== 不可用 ===");
+    out.push_str("\n=== 不可用 ===\n");
     for (ip, e) in &bad {
-        println!("{ip:18} {e}");
+        out.push_str(&format!("{ip:18} {e}\n"));
     }
     if let Some((ip, ms)) = ok.first() {
-        println!("\n最优: {ip} ({ms:.0} ms)");
-        println!("\n手动加 hosts（二选一）:");
-        println!("1) 记事本管理员打开 C:\\Windows\\System32\\drivers\\etc\\hosts，末尾加一行:");
-        println!("   {ip} {host}");
-        println!("2) PowerShell（管理员）执行:");
-        println!("   Add-Content C:\\Windows\\System32\\drivers\\etc\\hosts '{ip} {host}'");
-        println!("加完执行 ipconfig /flushdns 刷新缓存。");
-        println!("\n注意：api.github.com、objects.githubusercontent.com、github.githubassets.com 等也要分别测、分别写 hosts。");
+        out.push_str(&format!("\n最优: {ip} ({ms:.0} ms)\n\n手动加 hosts（二选一）:\n"));
+        out.push_str("1) 记事本管理员打开 C:\\Windows\\System32\\drivers\\etc\\hosts，末尾加一行:\n");
+        out.push_str(&format!("   {ip} {host}\n"));
+        out.push_str("2) PowerShell（管理员）执行:\n");
+        out.push_str(&format!("   Add-Content C:\\Windows\\System32\\drivers\\etc\\hosts '{ip} {host}'\n"));
+        out.push_str("加完执行 ipconfig /flushdns 刷新缓存。\n");
+        out.push_str("\n注意：api.github.com、objects.githubusercontent.com、github.githubassets.com 等也要分别测、分别写 hosts。\n");
     }
+    out
+}
+
+struct App {
+    host: String,
+    result: std::sync::Arc<std::sync::Mutex<String>>,
+    running: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        ctx.request_repaint_after(Duration::from_millis(300));
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.heading("GitHub 优选 IP 真测");
+            ui.horizontal(|ui| {
+                ui.label("域名:");
+                ui.text_edit_singleline(&mut self.host);
+                let running = self.running.load(std::sync::atomic::Ordering::SeqCst);
+                if ui.add_enabled(!running, egui::Button::new(if running { "测试中…" } else { "开始测试" })).clicked() {
+                    let host = self.host.clone();
+                    let result = self.result.clone();
+                    let running = self.running.clone();
+                    running.store(true, std::sync::atomic::Ordering::SeqCst);
+                    *result.lock().unwrap() = "获取候选并真测中…".into();
+                    std::thread::spawn(move || {
+                        let text = run_test(&host);
+                        *result.lock().unwrap() = text;
+                        running.store(false, std::sync::atomic::Ordering::SeqCst);
+                    });
+                }
+                if ui.button("复制全部结果").clicked() {
+                    ctx.copy_text(self.result.lock().unwrap().clone());
+                }
+            });
+            ui.separator();
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                let text = self.result.lock().unwrap().clone();
+                ui.add(egui::TextEdit::multiline(&mut text.as_str()).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
+            });
+        });
+    }
+}
+
+fn setup_chinese_font(ctx: &egui::Context) {
+    for path in [r"C:\Windows\Fonts\msyh.ttc", r"C:\Windows\Fonts\simhei.ttf", r"C:\Windows\Fonts\simsun.ttc"] {
+        if let Ok(data) = std::fs::read(path) {
+            let mut fonts = egui::FontDefinitions::default();
+            fonts.font_data.insert("cjk".into(), egui::FontData::from_owned(data).into());
+            for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                fonts.families.entry(family).or_default().insert(0, "cjk".into());
+            }
+            ctx.set_fonts(fonts);
+            return;
+        }
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([900.0, 600.0]).with_title("GitHub 优选 IP 真测"),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "GitHub 优选 IP 真测",
+        options,
+        Box::new(|cc| {
+            setup_chinese_font(&cc.egui_ctx);
+            Ok(Box::new(App {
+                host: "github.com".into(),
+                result: Default::default(),
+                running: Default::default(),
+            }))
+        }),
+    )
 }
