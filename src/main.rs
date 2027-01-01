@@ -153,7 +153,13 @@ fn main() {
         println!("{ip:18} {e}");
     }
     if let Some((ip, ms)) = ok.first() {
-        println!("\n最优: {ip} ({ms:.0} ms)\nhosts 写法:\n{ip} {host}");
+        println!("\n最优: {ip} ({ms:.0} ms)");
+        println!("\n手动加 hosts（二选一）:");
+        println!("1) 记事本管理员打开 C:\\Windows\\System32\\drivers\\etc\\hosts，末尾加一行:");
+        println!("   {ip} {host}");
+        println!("2) PowerShell（管理员）执行:");
+        println!("   Add-Content C:\\Windows\\System32\\drivers\\etc\\hosts '{ip} {host}'");
+        println!("加完执行 ipconfig /flushdns 刷新缓存。");
         println!("\n注意：api.github.com、objects.githubusercontent.com、github.githubassets.com 等也要分别测、分别写 hosts。");
     }
 }
