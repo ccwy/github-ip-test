@@ -18,13 +18,7 @@ const DOMAINS: &[&str] = &[
 fn gather_candidates(host: &str) -> Vec<String> {
     use std::collections::BTreeSet;
     let mut set: BTreeSet<String> = BTreeSet::new();
-    if let Ok(addrs) = format!("{host}:443").to_socket_addrs() {
-        for a in addrs {
-            if a.is_ipv4() {
-                set.insert(a.ip().to_string());
-            }
-        }
-    }
+    // 不用系统 DNS：hosts 里写死的旧 IP 会污染候选。只用 DoH + 官方段。
     let doh = [
         format!("https://dns.alidns.com/resolve?name={host}&type=A"),
         format!("https://doh.pub/dns-query?name={host}&type=A"),
