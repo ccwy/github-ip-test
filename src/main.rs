@@ -1,16 +1,23 @@
+#![windows_subsystem = "windows"]
 //! GitHub 优选 IP 真测：带 SNI 做 TLS 握手 + HTTP 请求，淘汰 ping 通但打不开的 IP。
-//! 用法：github-ip-test [域名，默认 github.com]
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// 候选获取：①系统 DNS 解析 ②DoH 多源解析（阿里/腾讯/Cloudflare/Google）
-/// ③GitHub 官方 IP 段展开采样。三路合并去重。
+const DOMAINS: &[&str] = &[
+    "github.com",
+    "api.github.com",
+    "objects.githubusercontent.com",
+    "raw.githubusercontent.com",
+    "github.githubassets.com",
+    "codeload.github.com",
+];
+
 fn gather_candidates(host: &str) -> Vec<String> {
     use std::collections::BTreeSet;
     let mut set: BTreeSet<String> = BTreeSet::new();
-    // ① 系统 DNS
     if let Ok(addrs) = format!("{host}:443").to_socket_addrs() {
         for a in addrs {
             if a.is_ipv4() {
@@ -18,7 +25,6 @@ fn gather_candidates(host: &str) -> Vec<String> {
             }
         }
     }
-    // ② DoH 多源
     let doh = [
         format!("https://dns.alidns.com/resolve?name={host}&type=A"),
         format!("https://doh.pub/dns-query?name={host}&type=A"),
@@ -32,7 +38,6 @@ fn gather_candidates(host: &str) -> Vec<String> {
             }
         }
     }
-    // ③ GitHub 官方段展开（github.com 所在段采样）
     if host == "github.com" || host.ends_with(".github.com") {
         for base in ["140.82.112", "140.82.113", "140.82.114", "140.82.121"] {
             for last in [3u8, 4, 5, 6] {
@@ -43,7 +48,6 @@ fn gather_candidates(host: &str) -> Vec<String> {
     set.into_iter().collect()
 }
 
-/// 极简 HTTPS GET（DoH 用，JSON 接口）。
 fn https_get(url: &str) -> Option<String> {
     let rest = url.strip_prefix("https://")?;
     let (host, path) = rest.split_once('/')?;
@@ -69,7 +73,6 @@ fn https_get(url: &str) -> Option<String> {
     Some(buf)
 }
 
-/// 从 DoH JSON 里抠 IPv4。
 fn extract_ips(body: &str) -> Vec<String> {
     let mut out = Vec::new();
     for part in body.split('"') {
@@ -112,21 +115,20 @@ fn test_ip(ip: &str, host: &str, config: &Arc<rustls::ClientConfig>) -> Result<f
     Ok(total / 2.0)
 }
 
-fn run_test(host: &str) -> String {
-    let host = host.to_string();
+/// 单域名测试，返回 (明细, 最优IP)。
+fn run_one(host: &str) -> (String, Option<String>) {
     let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let config = Arc::new(
         rustls::ClientConfig::builder()
             .with_root_certificates(roots)
             .with_no_client_auth(),
     );
-    let candidates = gather_candidates(&host);
-    let mut out = format!("获取候选 {} 个 IP（TLS+SNI+HTTP 两轮真测）\n\n", candidates.len());
+    let candidates = gather_candidates(host);
     let handles: Vec<_> = candidates
         .iter()
         .map(|ip| {
-            let ip = ip.to_string();
-            let host = host.clone();
+            let ip = ip.clone();
+            let host = host.to_string();
             let config = config.clone();
             std::thread::spawn(move || {
                 let r = test_ip(&ip, &host, &config);
@@ -135,39 +137,27 @@ fn run_test(host: &str) -> String {
         })
         .collect();
     let mut ok: Vec<(String, f64)> = Vec::new();
-    let mut bad: Vec<(String, String)> = Vec::new();
+    let mut bad = 0usize;
     for h in handles {
         let (ip, r) = h.join().unwrap();
         match r {
             Ok(ms) => ok.push((ip, ms)),
-            Err(e) => bad.push((ip, e)),
+            Err(_) => bad += 1,
         }
     }
     ok.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
-    out.push_str("=== 可用（按耗时）===\n");
-    for (ip, ms) in &ok {
-        out.push_str(&format!("{ip:18} {ms:7.0} ms\n"));
+    let mut out = format!("【{host}】候选 {} 个，可用 {} 个，不可用 {} 个\n", candidates.len(), ok.len(), bad);
+    for (ip, ms) in ok.iter().take(5) {
+        out.push_str(&format!("  {ip:18} {ms:7.0} ms\n"));
     }
-    out.push_str("\n=== 不可用 ===\n");
-    for (ip, e) in &bad {
-        out.push_str(&format!("{ip:18} {e}\n"));
-    }
-    if let Some((ip, ms)) = ok.first() {
-        out.push_str(&format!("\n最优: {ip} ({ms:.0} ms)\n\n手动加 hosts（二选一）:\n"));
-        out.push_str("1) 记事本管理员打开 C:\\Windows\\System32\\drivers\\etc\\hosts，末尾加一行:\n");
-        out.push_str(&format!("   {ip} {host}\n"));
-        out.push_str("2) PowerShell（管理员）执行:\n");
-        out.push_str(&format!("   Add-Content C:\\Windows\\System32\\drivers\\etc\\hosts '{ip} {host}'\n"));
-        out.push_str("加完执行 ipconfig /flushdns 刷新缓存。\n");
-        out.push_str("\n注意：api.github.com、objects.githubusercontent.com、github.githubassets.com 等也要分别测、分别写 hosts。\n");
-    }
-    out
+    let best = ok.first().map(|(ip, _)| ip.clone());
+    (out, best)
 }
 
 struct App {
-    host: String,
-    result: std::sync::Arc<std::sync::Mutex<String>>,
-    running: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    detail: Arc<Mutex<String>>,
+    hosts_text: Arc<Mutex<String>>,
+    running: Arc<AtomicBool>,
 }
 
 impl eframe::App for App {
@@ -176,29 +166,63 @@ impl eframe::App for App {
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading("GitHub 优选 IP 真测");
             ui.horizontal(|ui| {
-                ui.label("域名:");
-                ui.text_edit_singleline(&mut self.host);
-                let running = self.running.load(std::sync::atomic::Ordering::SeqCst);
-                if ui.add_enabled(!running, egui::Button::new(if running { "测试中…" } else { "开始测试" })).clicked() {
-                    let host = self.host.clone();
-                    let result = self.result.clone();
+                let running = self.running.load(Ordering::SeqCst);
+                let btn = egui::Button::new(
+                    egui::RichText::new(if running { "测试中…" } else { "开始测试（6 个域名）" })
+                        .color(egui::Color32::WHITE)
+                        .size(16.0),
+                )
+                .fill(egui::Color32::from_rgb(30, 110, 220));
+                if ui.add_enabled(!running, btn).clicked() {
+                    let detail = self.detail.clone();
+                    let hosts_text = self.hosts_text.clone();
                     let running = self.running.clone();
-                    running.store(true, std::sync::atomic::Ordering::SeqCst);
-                    *result.lock().unwrap() = "获取候选并真测中…".into();
+                    running.store(true, Ordering::SeqCst);
+                    *detail.lock().unwrap() = "获取候选并真测中…".into();
+                    hosts_text.lock().unwrap().clear();
                     std::thread::spawn(move || {
-                        let text = run_test(&host);
-                        *result.lock().unwrap() = text;
-                        running.store(false, std::sync::atomic::Ordering::SeqCst);
+                        let mut all_detail = String::new();
+                        let mut hosts_lines = String::new();
+                        for host in DOMAINS {
+                            let (d, best) = run_one(host);
+                            all_detail.push_str(&d);
+                            all_detail.push('\n');
+                            *detail.lock().unwrap() = all_detail.clone();
+                            if let Some(ip) = best {
+                                hosts_lines.push_str(&format!("{ip} {host}\n"));
+                                *hosts_text.lock().unwrap() = hosts_lines.clone();
+                            }
+                        }
+                        running.store(false, Ordering::SeqCst);
                     });
                 }
-                if ui.button("复制全部结果").clicked() {
-                    ctx.copy_text(self.result.lock().unwrap().clone());
+                let copy_btn = egui::Button::new(
+                    egui::RichText::new("复制 hosts 结果").color(egui::Color32::WHITE).size(16.0),
+                )
+                .fill(egui::Color32::from_rgb(30, 150, 70));
+                if ui.add(copy_btn).clicked() {
+                    ctx.copy_text(self.hosts_text.lock().unwrap().clone());
                 }
             });
             ui.separator();
+            ui.label(egui::RichText::new("优选结果（复制后粘贴到 hosts 末尾）:").strong().size(15.0));
+            let mut hosts = self.hosts_text.lock().unwrap().clone();
+            ui.add(
+                egui::TextEdit::multiline(&mut hosts)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(7)
+                    .font(egui::TextStyle::Monospace),
+            );
+            ui.label(
+                egui::RichText::new("手动修改: 记事本管理员打开 C:\\Windows\\System32\\drivers\\etc\\hosts 粘贴；或 PowerShell（管理员）逐行 Add-Content；加完 ipconfig /flushdns")
+                    .color(egui::Color32::DARK_GRAY)
+                    .size(13.0),
+            );
+            ui.separator();
+            ui.label(egui::RichText::new("测试明细:").strong().size(15.0));
             egui::ScrollArea::vertical().show(ui, |ui| {
-                let text = self.result.lock().unwrap().clone();
-                ui.add(egui::TextEdit::multiline(&mut text.as_str()).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
+                let text = self.detail.lock().unwrap().clone();
+                ui.label(egui::RichText::new(text).monospace().size(14.0));
             });
         });
     }
@@ -228,9 +252,10 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| {
             setup_chinese_font(&cc.egui_ctx);
+            cc.egui_ctx.set_visuals(egui::Visuals::light());
             Ok(Box::new(App {
-                host: "github.com".into(),
-                result: Default::default(),
+                detail: Default::default(),
+                hosts_text: Default::default(),
                 running: Default::default(),
             }))
         }),
